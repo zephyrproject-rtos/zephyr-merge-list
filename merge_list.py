@@ -65,6 +65,7 @@ class PRData:
     ci_age_days: int = field(default=None)
     ci_run_recent: bool = field(default=False)
     dismissed: bool = field(default=False)
+    missing_checks: list = field(default_factory=list)
     frozen: bool = field(default=False)
     debug: list = field(default=None)
 
@@ -115,6 +116,46 @@ def set_ci_age_data(repo, data):
         return
 
     data.ci_run_recent = True
+
+
+def get_required_checks(repo, branch, cache={}):
+    """Return the status checks the branch rulesets require to merge."""
+    if branch not in cache:
+        required = set()
+        page = 1
+        while True:
+            _, rules = repo.requester.requestJsonAndCheck(
+                "GET", f"{repo.url}/rules/branches/{branch}",
+                parameters={"per_page": PER_PAGE, "page": page})
+            for rule in rules:
+                if rule["type"] == "required_status_checks":
+                    for check in rule["parameters"]["required_status_checks"]:
+                        required.add(check["context"])
+            if len(rules) < PER_PAGE:
+                break
+            page += 1
+        print(f"required checks: {branch}: {sorted(required)}")
+        cache[branch] = required
+    return cache[branch]
+
+
+def get_missing_checks(repo, pr):
+    """Return the required checks that never reported on the PR head.
+
+    The rollup only covers the checks that did report, so it reads SUCCESS
+    when the required workflows never started; GitHub still refuses to
+    merge until every required check has reported.
+    """
+    required = get_required_checks(repo, pr.base.ref)
+    if not required:
+        return []
+
+    commit = repo.get_commit(pr.head.sha)
+    reported = {run.name for run in commit.get_check_runs()}
+    if not required <= reported:
+        reported |= {status.context for status in commit.get_statuses()}
+
+    return sorted(required - reported)
 
 
 def evaluate_criteria(repo, number, data):
@@ -226,7 +267,11 @@ def ci_gate(data):
     merge past a failing or stuck required check, so it satisfies the
     gate the same way a green run does.
     """
-    if data.override_required or data.ci_state == "SUCCESS":
+    if data.override_required:
+        return "pass"
+    if data.missing_checks:
+        return "wait"
+    if data.ci_state == "SUCCESS":
         return "pass"
     if data.ci_state in ("FAILURE", "ERROR"):
         return "fail"
@@ -321,6 +366,11 @@ def table_entry(number, data):
     elif ci == "fail":
         ci_status = gate_icon("ci", "fail", "CI is failing")
         ci_search = "ci failing red"
+    elif data.missing_checks:
+        ci_status = gate_icon(
+            "ci", "wait",
+            "Required checks have not run: " + ", ".join(data.missing_checks))
+        ci_search = "ci required checks missing not run"
     elif ci == "wait":
         ci_status = gate_icon("ci", "wait", "CI is still running")
         ci_search = "ci running pending"
@@ -435,6 +485,7 @@ def json_entry(number, data):
         "mergeable_state": pr.mergeable_state,
         "approved": data.approved,
         "ci_state": data.ci_state,
+        "missing_required_checks": data.missing_checks,
         "assignee_approved": data.assignee,
         "review_window_elapsed": data.time,
         "time_left_hours": data.time_left,
@@ -725,7 +776,18 @@ def main(argv):
             print(f"ignoring: {number} ref={pr.base.ref}")
             continue
 
-        pr_data[number] = PRData(pr_raw=pr_raw, pr=pr, frozen=frozen)
+        # Like any other PR that is not green, one whose required checks
+        # never ran is only listed when it is a hotfix or will be overridden.
+        missing_checks = get_missing_checks(repo, pr)
+        if missing_checks:
+            print(f"missing required checks: {number}: {missing_checks}")
+            labels = [label["name"] for label in pr_raw["labels"]["nodes"]]
+            if (HOTFIX_LABEL not in labels and
+                    OVERRIDE_REQUIRED_LABEL not in labels):
+                continue
+
+        pr_data[number] = PRData(pr_raw=pr_raw, pr=pr, frozen=frozen,
+                                 missing_checks=missing_checks)
 
     for number, data in pr_data.items():
         evaluate_criteria(repo, number, data)

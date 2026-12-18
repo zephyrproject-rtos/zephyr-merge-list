@@ -872,7 +872,7 @@ addEventListener("DOMContentLoaded", () => {
 		in the review window.</span></p>
 	<p class="help-gate-note"><span class="gate-icon gate-ci gate-wait"
 		aria-hidden="true"><i data-lucide="refresh-cw"></i></span>
-		<span>A yellow arrow means CI is still running.</span></p>
+		<span>A yellow arrow means CI is still running, or that a required check has not run yet.</span></p>
 
 	<h4>My PR has four green icons. Why hasn&rsquo;t it been merged?</h4>
 	<p>Release engineers process ready PRs several times a day, so it will
